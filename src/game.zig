@@ -314,7 +314,9 @@ pub const World = struct { // MARK: World
 	}
 
 	pub fn @"continue"(self: *World) !void {
-		try self.finishHandshake(try self.connect());
+		const zon = try self.connect();
+		errdefer self.manager.deinit();
+		try self.finishHandshake(zon);
 	}
 
 	pub fn deinit(self: *World) void {
@@ -363,8 +365,19 @@ pub const World = struct { // MARK: World
 	pub fn finishHandshake(self: *World, zon: ZonElement) !void {
 		self.conn.manager.world = self;
 		main.game.world = self;
+		errdefer {
+			self.manager.world = null;
+			main.game.world = null;
+		}
 		errdefer main.heap.allocators.destroyWorldArena();
-		errdefer self.conn.deinit();
+		errdefer {
+			// The network thread is waiting for the assets, so it must be released before waiting for it to finish.
+			// Disconnecting first ensures that it doesn't process any further packets.
+			self.conn.disconnect();
+			network.protocols.handshake.signalLoadedAssets(self.conn);
+			self.manager.finishCurrentReceive();
+			self.conn.deinit();
+		}
 		self.itemDrops.init(main.globalAllocator);
 		errdefer self.itemDrops.deinit();
 
@@ -385,8 +398,14 @@ pub const World = struct { // MARK: World
 		const path = main.stackAllocator.print("{s}/serverAssets", .{main.files.cubyzDirStr()});
 		defer main.stackAllocator.free(path);
 		try assets.loadWorldAssets(path, self.blockPalette, self.itemPalette, self.proceduralItemPalette, self.biomePalette, self.entityModelPalette, self.entityComponentPalette);
+		errdefer assets.unloadAssets();
 		player.id = @fromBackingInt(zon.get(u32, "player_id") orelse @backingInt(main.entity.Entity.noValue));
 		player.inventory = ClientInventory.init(main.globalAllocator, player.inventorySize, .serverShared, .{.playerInventory = player.id}, .{});
+		errdefer {
+			self.connected = false;
+			player.inventory.deinit(main.globalAllocator);
+			main.sync.client.reset();
+		}
 		self.playerBiome = .init(main.server.terrain.biomes.getPlaceholderBiome());
 		main.audio.setMusic(self.playerBiome.raw.preferredMusic);
 
@@ -396,8 +415,9 @@ pub const World = struct { // MARK: World
 		main.models.uploadModels();
 		main.entity_model.loadModelsAndTexture();
 
+		errdefer player.super.deinit(.client);
 		try player.loadFrom(zon.getChild("player"));
-		main.network.protocols.handshake.signalLoadedAssets();
+		main.network.protocols.handshake.signalLoadedAssets(self.conn);
 
 		self.paused = false;
 	}
@@ -621,6 +641,7 @@ pub fn getBlockWithSide(comptime side: main.sync.Side, x: i32, y: i32, z: i32) ?
 pub fn update(deltaTime: f64) void { // MARK: update()
 	if (world.?.shouldRestart.load(.acquire)) {
 		restart();
+		if (world == null) return;
 	}
 	main.sync.client.update() catch |err| {
 		std.log.err("Got error while processing server sync commands: {s}. Disconnecting", .{@errorName(err)});

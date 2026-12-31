@@ -126,13 +126,14 @@ pub const handshake = struct { // MARK: handshake
 					handshakeZon = ZonElement.parseFromString(main.stackAllocator, null, reader.remaining);
 					defer handshakeZon.deinit(main.stackAllocator);
 					conn.handShakeState.store(.complete, .monotonic);
+					hasFinishedLoadingAssets = false;
 					conn.handShakeWaiting.broadcast(main.io); // Notify the waiting client thread.
 					conn.mutex.lock();
 					while (!hasFinishedLoadingAssets) {
 						assetsLoadedCondition.waitUncancelable(main.io, &conn.mutex.super);
 					}
 					conn.mutex.unlock();
-					hasFinishedLoadingAssets = false;
+					if (conn.connectionState.load(.monotonic) == .disconnected) return error.Disconnected;
 				},
 				.start, .complete => {},
 			}
@@ -290,7 +291,9 @@ pub const handshake = struct { // MARK: handshake
 		return handshakeZon;
 	}
 
-	pub fn signalLoadedAssets() void {
+	pub fn signalLoadedAssets(conn: *Connection) void {
+		conn.mutex.lock();
+		defer conn.mutex.unlock();
 		main.network.protocols.handshake.hasFinishedLoadingAssets = true;
 		main.network.protocols.handshake.assetsLoadedCondition.signal(main.io);
 	}
