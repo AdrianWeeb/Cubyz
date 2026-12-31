@@ -191,8 +191,13 @@ pub const User = struct { // MARK: User
 			};
 		}
 
-		main.heap.garbage_collection.deferredFree(.{.ptr = self, .freeFunction = main.meta.castFunctionSelfToAnyopaque(privateDeinit)});
-		main.heap.garbage_collection.deferredFree(.{.ptr = self, .freeFunction = main.meta.castFunctionSelfToAnyopaque(pause)});
+		usersPendingCleanup += 1;
+		main.heap.garbage_collection.deferredFree(.{.ptr = self, .freeFunction = main.meta.castFunctionSelfToAnyopaque(pauseAndDeinit)});
+	}
+	fn pauseAndDeinit(self: *User) void {
+		self.pause();
+		self.privateDeinit();
+		usersPendingCleanup -= 1;
 	}
 	pub fn pause(self: *User) void {
 		self.state = switch (self.state) {
@@ -579,6 +584,7 @@ var userMutex: main.utils.Mutex = .{};
 var users: main.ListManaged(*User) = undefined;
 var userDeinitList: main.utils.ConcurrentQueue(*User) = undefined;
 var userConnectList: main.utils.ConcurrentQueue(*User) = undefined;
+var usersPendingCleanup: usize = 0; // Only accessed from the server thread
 
 pub var connectionManager: *ConnectionManager = undefined;
 
@@ -588,6 +594,7 @@ var restart: bool = true;
 var lastTime: std.Io.Timestamp = undefined;
 
 var thread: ?std.Thread = null;
+var threadFinished: std.atomic.Value(bool) = .init(false);
 
 fn init(name: []const u8, singlePlayerPort: ?u16, mode: ServerWorld.Mode) void { // MARK: init()
 	main.heap.allocators.createWorldArena();
@@ -726,6 +733,7 @@ fn update() void { // MARK: update()
 }
 
 pub fn startAndCreateThread(name: []const u8, port: u16, mode: ServerWorld.Mode) void {
+	threadFinished.store(false, .monotonic);
 	thread = std.Thread.spawn(.{}, main.server.startFromNewThread, .{name, port, mode}) catch |err| {
 		std.log.err("Encountered error while starting server thread: {s}", .{@errorName(err)});
 		return;
@@ -739,6 +747,7 @@ fn startFromNewThread(name: []const u8, port: u16, mode: ServerWorld.Mode) void 
 	main.initThreadLocals();
 	defer main.deinitThreadLocals();
 	startFromExistingThread(name, port, mode);
+	threadFinished.store(true, .release);
 }
 
 pub fn startFromExistingThread(name: []const u8, port: ?u16, mode: ServerWorld.Mode) void {
@@ -786,6 +795,12 @@ pub fn startFromExistingThread(name: []const u8, port: ?u16, mode: ServerWorld.M
 			}
 			update();
 		}
+
+		// Cleaning up a user requires the world and the inventories, which are destroyed in deinit.
+		while (usersPendingCleanup != 0) {
+			main.heap.garbage_collection.syncPoint();
+			main.io.sleep(.fromMilliseconds(1), .awake) catch {};
+		}
 	}
 }
 
@@ -796,7 +811,13 @@ pub fn stop(typ: StopType) void {
 	}
 	running.store(false, .release);
 	if (typ == .stopAndWait) {
-		if (thread) |t| t.join();
+		if (thread) |t| {
+			while (!threadFinished.load(.acquire)) { // The server may be waiting for a garbage collection cycle, which needs this thread to participate.
+				main.heap.garbage_collection.syncPoint();
+				main.io.sleep(.fromMilliseconds(1), .awake) catch {};
+			}
+			t.join();
+		}
 	}
 }
 
