@@ -732,11 +732,11 @@ fn update() void { // MARK: update()
 	}
 }
 
-pub fn startAndCreateThread(name: []const u8, port: u16, mode: ServerWorld.Mode) void {
+pub fn startAndCreateThread(name: []const u8, port: u16, mode: ServerWorld.Mode) !void {
 	threadFinished.store(false, .monotonic);
 	thread = std.Thread.spawn(.{}, main.server.startFromNewThread, .{name, port, mode}) catch |err| {
 		std.log.err("Encountered error while starting server thread: {s}", .{@errorName(err)});
-		return;
+		return err;
 	};
 	thread.?.setName(main.io, "Server") catch |err| {
 		std.log.warn("Failed to rename Server thread: {s}", .{@errorName(err)});

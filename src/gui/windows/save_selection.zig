@@ -63,7 +63,7 @@ pub fn openWorld(name: []const u8) !void {
 	}
 
 	std.log.info("Opening world {s}", .{name});
-	main.server.startAndCreateThread(name, clientConnection.localPort, mode);
+	try main.server.startAndCreateThread(name, clientConnection.localPort, mode);
 	errdefer main.server.stop(.stopAndWait);
 
 	while (!main.server.running.load(.acquire)) {
